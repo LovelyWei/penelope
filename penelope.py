@@ -6587,8 +6587,10 @@ class MCPServer:
 		return None
 
 	def start(self):
-		"""Bind and serve in a background thread; resolves self.port if it was 0. Returns self."""
+		"""Bind and serve MCP over HTTP+SSE in a background thread."""
 		import hmac
+		import queue
+		from urllib.parse import parse_qs, quote, urlsplit
 		from http.server import BaseHTTPRequestHandler
 		try:
 			from http.server import ThreadingHTTPServer
@@ -6599,6 +6601,8 @@ class MCPServer:
 				daemon_threads = True
 				block_on_close = False
 		mcp = self
+		sse_sessions = {}
+		sse_lock = threading.Lock()
 
 		class Handler(BaseHTTPRequestHandler):
 			protocol_version = 'HTTP/1.1'
@@ -6624,27 +6628,75 @@ class MCPServer:
 				return auth.startswith(prefix) and hmac.compare_digest(auth[len(prefix):], mcp.token)
 
 			def do_GET(self):
-				self._reply(405)
-
-			def do_POST(self):
+				target = urlsplit(self.path)
+				if target.path.rstrip('/') != '/sse':
+					return self._reply(404)
 				if not self._authorized():
 					return self._reply(401)
-				length = int(self.headers.get('Content-Length') or 0)
+
+				session_id = secrets.token_urlsafe(24)
+				messages = queue.Queue()
+				with sse_lock:
+					sse_sessions[session_id] = messages
+
+				self.send_response(200)
+				self.send_header('Content-Type', 'text/event-stream')
+				self.send_header('Cache-Control', 'no-cache, no-transform')
+				self.send_header('Connection', 'keep-alive')
+				self.send_header('X-Accel-Buffering', 'no')
+				self.end_headers()
+				endpoint = f'/message?sessionId={quote(session_id)}'
+				try:
+					self.wfile.write(f'event: endpoint\ndata: {endpoint}\n\n'.encode())
+					self.wfile.flush()
+					while True:
+						try:
+							payload = messages.get(timeout=15)
+						except queue.Empty:
+							self.wfile.write(b': keepalive\n\n')
+						else:
+							self.wfile.write(b'event: message\ndata: ' + payload + b'\n\n')
+						self.wfile.flush()
+				except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
+					pass
+				finally:
+					with sse_lock:
+						if sse_sessions.get(session_id) is messages:
+							del sse_sessions[session_id]
+
+			def do_POST(self):
+				target = urlsplit(self.path)
+				if target.path.rstrip('/') != '/message':
+					return self._reply(404)
+				if not self._authorized():
+					return self._reply(401)
+				session_ids = parse_qs(target.query).get('sessionId', [])
+				if len(session_ids) != 1:
+					return self._reply(400)
+				with sse_lock:
+					messages = sse_sessions.get(session_ids[0])
+				if messages is None:
+					return self._reply(404)
+				try:
+					length = int(self.headers.get('Content-Length') or 0)
+				except ValueError:
+					return self._reply(400)
 				if length < 0 or length > mcp.MAX_OUTPUT:
 					return self._reply(400)
 				try:
 					req = json.loads(self.rfile.read(length) or b'{}')
 				except json.JSONDecodeError:
-					return self._reply(200, json.dumps(
-						{'jsonrpc': '2.0', 'id': None,
-						 'error': {'code': -32700, 'message': 'Parse error'}}).encode())
-				if isinstance(req, list):
-					out = [r for r in (mcp._jsonrpc(x) for x in req) if r is not None]
-					payload = json.dumps(out).encode() if out else b''
+					response = {'jsonrpc': '2.0', 'id': None,
+						'error': {'code': -32700, 'message': 'Parse error'}}
 				else:
-					resp = mcp._jsonrpc(req)
-					payload = json.dumps(resp).encode() if resp is not None else b''
-				self._reply(200 if payload else 202, payload)
+					if isinstance(req, list):
+						responses = [r for r in (mcp._jsonrpc(x) for x in req) if r is not None]
+						response = responses or None
+					else:
+						response = mcp._jsonrpc(req)
+				if response is not None:
+					messages.put(json.dumps(response, separators=(',', ':')).encode())
+				self._reply(202)
 
 		class _Server(ThreadingHTTPServer):
 			daemon_threads = True
@@ -6660,9 +6712,9 @@ class MCPServer:
 			logger.warning(f"MCP is bound to {self.host} (non-loopback) and is reachable over the network. "
 			               f"Prefer 127.0.0.1 and forward it instead: ssh -L {self.port}:127.0.0.1:{self.port} <host>")
 
-		url = f"http://{self.host}:{self.port}/"
-		logger.info(f"MCP server listening on {url}. Register with:")
-		print(f'claude mcp add --transport http penelope {url} --header "Authorization: Bearer {self.token}"')
+		url = f"http://{self.host}:{self.port}/sse"
+		logger.info(f"MCP SSE server listening on {url}. Connect with Supergateway:")
+		print(f'npx -y supergateway --sse "{url}" --oauth2Bearer "{self.token}"')
 		return self
 
 
@@ -7234,7 +7286,7 @@ def main():
 	misc.add_argument("--no-disk", help="Keep all state in RAM (tmpfs); nothing persists to disk", action="store_true")
 
 	mcp = parser.add_argument_group("MCP")
-	mcp.add_argument("--mcp", help="Enable the MCP server over local HTTP", action="store_true")
+	mcp.add_argument("--mcp", help="Enable the MCP server over local HTTP+SSE", action="store_true")
 	mcp.add_argument("--mcp-host", help="Host/IP to bind (default: 127.0.0.1)", type=str, metavar='')
 	mcp.add_argument("--mcp-port", help="Port to bind (default: saved port, else a random free port persisted to ~/.penelope/mcp.json)", type=int, metavar='')
 	mcp.add_argument("--mcp-token", help="Bearer token (default: saved token, else auto-generated and persisted)", type=str, metavar='')

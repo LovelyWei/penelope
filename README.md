@@ -78,7 +78,7 @@ pipx install penelope-shell-handler
 - Serve files and folders over HTTP (`-s`)
 - Can be imported by Python exploits to handle shells in the same terminal (see [extras/exploit_examples](https://github.com/brightio/penelope/tree/main/extras/exploit_examples))
 - Can be used with Metasploit exploits by disabling the default handler with `set DisablePayloadHandler True`
-- Expose live sessions to an MCP client like Claude Code with the `--mcp` switch (local HTTP, token-authenticated), driving the same shells alongside you
+- Expose live sessions over MCP HTTP+SSE with the `--mcp` switch (local HTTP, token-authenticated), driving the same shells alongside you
 
 ### Modules
 
@@ -89,6 +89,21 @@ pipx install penelope-shell-handler
 ![meterpreter](https://github.com/user-attachments/assets/b9cda69c-e25c-41e1-abe2-ce18ba13c4ed)
 
 ## Usage
+
+### MCP over SSE (`--mcp`)
+
+Penelope exposes an authenticated SSE endpoint at `http://127.0.0.1:PORT/sse`.
+Start it with `--mcp`, then use the Supergateway command printed at startup:
+
+```bash
+npx -y supergateway --sse "http://127.0.0.1:PORT/sse" \
+  --oauth2Bearer "TOKEN"
+```
+
+Supergateway connects to Penelope's SSE transport and presents it to a local
+MCP client over stdio. Responses are delivered through the SSE connection;
+client JSON-RPC messages are accepted at the per-session `/message` endpoint.
+
 ### Typical Usage
 ```bash
 penelope                          # Listening for reverse shells on 0.0.0.0:4444
@@ -181,7 +196,7 @@ Misc:
   --no-disk                     Keep all state in RAM (tmpfs); nothing persists to disk
 
 MCP:
-  --mcp                         Enable the MCP server over local HTTP
+  --mcp                         Enable the MCP server over local HTTP+SSE
   --mcp-host                    Host/IP to bind (default: 127.0.0.1)
   --mcp-port                    Port to bind (default: saved port, else a random free port persisted to ~/.penelope/mcp.json)
   --mcp-token                   Bearer token (default: saved token, else auto-generated and persisted)
